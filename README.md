@@ -14,7 +14,6 @@ Compacts PiG sessions with the models you choose, not the session's. A Go extens
   The session's model is never used. Fix the list, or switch model.
 - Without the file, PiG compacts as usual.
 - The conversation can go to every provider in the list.
-- With pig-secret-fence (after 0.1.0), secrets are hidden before the text is sent.
 - `/tree` branch summaries still use the session's model.
 
 PiG's own overrides apply:
@@ -26,4 +25,4 @@ PiG's own overrides apply:
 
 Changes to the file apply to the next compaction.
 
-Test, with no real model: `FENCE=<pig-secret-fence>/extensions/pig-secret-fence python3 test/e2e.py`
+Test, with no real model: `python3 test/e2e.py`
