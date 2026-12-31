@@ -1,0 +1,8 @@
+{
+  "name": "pig-custom-compaction",
+  "version": "0.1.0",
+  "description": "Compacts PiG sessions with the models you choose, without a Node process",
+  "license": "MIT",
+  "keywords": ["pig-package"],
+  "pi": {"extensions": ["extensions/pig-custom-compaction"]}
+}
