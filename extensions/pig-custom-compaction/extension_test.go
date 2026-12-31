@@ -27,6 +27,36 @@ func TestFits(t *testing.T) {
 	}
 }
 
+func TestPromptBudgetIncludesSystem(t *testing.T) {
+	if fits(strings.Repeat("x", 300), 100, 200) {
+		t.Fatal("no room for the system prompt")
+	}
+}
+
+func TestPrompt(t *testing.T) {
+	var p preparation
+	if err := json.Unmarshal([]byte(`{
+		"messagesToSummarize":[{"role":"branchSummary","summary":"branch note"},
+			{"role":"custom","content":"custom note"},
+			{"role":"bashExecution","command":"hidden","output":"excluded","excludeFromContext":true}],
+		"turnPrefixMessages":[{"role":"bashExecution","command":"echo ok","output":"visible output"}],
+		"previousSummary":"earlier note"}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	text, err := buildPrompt(p, "special focus")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"branch note", "custom note", "visible output", "unfinished", "earlier note", "special focus"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(text, "excluded") {
+		t.Fatal("included excluded shell output")
+	}
+}
+
 func TestFiles(t *testing.T) {
 	var p preparation
 	if err := json.Unmarshal([]byte(`{"fileOps":{"read":["b","a","w"],"written":["w"],"edited":["w","e"]}}`), &p); err != nil {

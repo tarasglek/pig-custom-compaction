@@ -1,6 +1,4 @@
-// Package customcompaction summarises compactions with other models than the
-// session's. If no configured model answers, the compaction is cancelled: the
-// session's model is never used for it.
+// Package customcompaction summarises with the listed models only.
 package customcompaction
 
 import (
@@ -51,78 +49,112 @@ Use this EXACT format:
 
 Be concise. Preserve exact file paths, function names, commands and error messages.`
 
-const maxTokens = 16000
+type config struct {
+	Models       []string
+	RequireScrub bool
+}
+
+func loadConfig() (config, error) {
+	path := os.Getenv("PIG_CUSTOM_COMPACTION_CONFIG")
+	if path == "" {
+		dir, err := sdk.AgentDir()
+		if err != nil {
+			return config{}, err
+		}
+		path = filepath.Join(dir, "custom-compaction.json")
+	}
+	raw, err := os.ReadFile(path)
+	var c config
+	if err == nil {
+		err = json.Unmarshal(raw, &c)
+	}
+	return c, err
+}
 
 type preparation struct {
-	FirstKeptEntryID string                                          `json:"firstKeptEntryId"`
-	TokensBefore     int                                             `json:"tokensBefore"`
-	Messages         []json.RawMessage                               `json:"messagesToSummarize"`
-	TurnPrefix       []json.RawMessage                               `json:"turnPrefixMessages"`
-	PreviousSummary  string                                          `json:"previousSummary"`
-	FileOps          struct{ Read, Written, Edited json.RawMessage } `json:"fileOps"`
+	FirstKeptEntryID string                                   `json:"firstKeptEntryId"`
+	TokensBefore     int                                      `json:"tokensBefore"`
+	Messages         []map[string]any                         `json:"messagesToSummarize"`
+	TurnPrefix       []map[string]any                         `json:"turnPrefixMessages"`
+	PreviousSummary  string                                   `json:"previousSummary"`
+	FileOps          struct{ Read, Written, Edited []string } `json:"fileOps"`
 }
 
 func Extension() *sdk.Extension {
 	ext := sdk.New("pig-custom-compaction")
+	var failedLeaf atomic.Pointer[string]
 	ext.OnEvent("session_before_compact", func(ctx sdk.Context, data map[string]any) (result any, err error) {
-		// PiG compacts with the session's model when a handler fails.
+		// Returning nil or a handler error lets PiG fall back to the session model.
+		cancel := map[string]any{"cancel": true}
 		defer func() {
 			if r := recover(); r != nil {
-				result, err = refuse(ctx, fmt.Errorf("%v", r))
+				err = fmt.Errorf("%v", r)
+			}
+			if err != nil {
+				ctx.Notify("custom-compaction: "+err.Error(), "error")
+				result, err = cancel, nil
 			}
 		}()
-		models, err := configuredModels()
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil // not configured
+		// PiG checks the same reply after the turn and again before the next prompt.
+		var leaf *string
+		if data["reason"] == "threshold" {
+			leaf, _ = ctx.GetLeafID()
+			if last := failedLeaf.Load(); last != nil && leaf != nil && *last == *leaf {
+				return cancel, nil
+			}
 		}
+		cfg, err := loadConfig()
 		if err != nil {
-			return refuse(ctx, err)
+			return nil, err
 		}
 		var p preparation
 		raw, err := json.Marshal(data["preparation"])
-		if err == nil {
-			err = json.Unmarshal(raw, &p)
-		}
 		if err != nil {
-			return refuse(ctx, err)
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
 		}
 		instructions, _ := data["customInstructions"].(string)
 		prompt, err := buildPrompt(p, instructions)
 		if err != nil {
-			return refuse(ctx, err)
+			return nil, err
 		}
-		if prompt, err = scrub(ctx, prompt); err != nil {
-			return refuse(ctx, err)
+		prompt, err = scrub(ctx, prompt, cfg.RequireScrub)
+		if err != nil {
+			return nil, err
 		}
-		for _, name := range ownFirst(models, ctx.ModelProvider()) {
-			summary, err := summarise(ctx, name, prompt)
+		for _, name := range ownFirst(cfg.Models, ctx.ModelProvider()) {
+			summary, usage, err := summarise(ctx, name, prompt)
 			if ctx.Err() != nil {
-				return map[string]any{"cancel": true}, nil
+				return cancel, nil
 			}
 			if err != nil {
 				ctx.Notify(fmt.Sprintf("custom-compaction: %s: %v", name, err), "warning")
 				continue
 			}
+			failedLeaf.Store(nil)
 			read, modified := files(p)
 			return map[string]any{"compaction": map[string]any{
 				"summary":          summary + fileTags("read-files", read) + fileTags("modified-files", modified),
 				"firstKeptEntryId": p.FirstKeptEntryID,
 				"tokensBefore":     p.TokensBefore,
+				"usage":            usage,
 				"details":          map[string]any{"readFiles": read, "modifiedFiles": modified, "model": name},
 			}}, nil
 		}
-		return refuse(ctx, errors.New("no configured model worked, so nothing was compacted"))
+		failedLeaf.Store(leaf)
+		return nil, errors.New("no configured model worked, so nothing was compacted")
 	})
 	return ext
 }
 
 var scrubs atomic.Int64
 
-// scrub has pig-secret-fence hide secrets, if it is installed. Emit returns
-// after every listener has, so no reply means that nobody listens.
-func scrub(ctx sdk.Context, text string) (string, error) {
+// The Go scrubber replies before Emit returns. Silence can also mean a listener failed.
+func scrub(ctx sdk.Context, text string, required bool) (string, error) {
 	id := fmt.Sprintf("custom-compaction-%d-%d", os.Getpid(), scrubs.Add(1))
-	replies := make(chan map[string]any, 1)
+	replies := make(chan map[string]any, 2)
 	off, err := ctx.Events().On("secret-fence:scrubbed", func(_ sdk.Context, data any) error {
 		if reply, _ := data.(map[string]any); reply["id"] == id {
 			select {
@@ -139,24 +171,19 @@ func scrub(ctx sdk.Context, text string) (string, error) {
 	if err := ctx.Events().Emit("secret-fence:scrub", map[string]any{"id": id, "text": text}); err != nil {
 		return "", err
 	}
-	select {
-	case reply := <-replies:
-		clean, ok := reply["text"].(string)
-		if !ok {
-			return "", errors.New("pig-secret-fence could not scan the conversation")
-		}
-		return clean, nil
-	default:
+	if len(replies) == 0 && !required {
 		return text, nil
 	}
+	if len(replies) != 1 {
+		return "", errors.New("expected exactly one scrub reply")
+	}
+	clean, ok := (<-replies)["text"].(string)
+	if !ok {
+		return "", errors.New("pig-secret-fence could not scan the conversation")
+	}
+	return clean, nil
 }
 
-func refuse(ctx sdk.Context, err error) (any, error) {
-	ctx.Notify("custom-compaction: "+err.Error(), "error")
-	return map[string]any{"cancel": true}, nil
-}
-
-// ownFirst moves the models of the session's provider to the front.
 func ownFirst(models []string, provider string) []string {
 	var own, rest []string
 	for _, m := range models {
@@ -169,39 +196,17 @@ func ownFirst(models []string, provider string) []string {
 	return append(own, rest...)
 }
 
-// outputLimit respects the model's own limit, which models.json can override.
-func outputLimit(model map[string]any) float64 {
-	if own, _ := model["maxTokens"].(float64); own > 0 {
-		return min(own, maxTokens)
-	}
-	return maxTokens
-}
-
-// fits estimates three characters per token, which is low for prose, so that a
-// request that is too large is not sent.
-func fits(prompt string, output, window float64) bool {
-	return window == 0 || float64(len(prompt)/3)+output <= window
-}
-
-func configuredModels() ([]string, error) {
-	path := os.Getenv("PIG_CUSTOM_COMPACTION_CONFIG")
-	if path == "" {
-		dir, err := sdk.AgentDir()
-		if err != nil {
-			return nil, err
-		}
-		path = filepath.Join(dir, "custom-compaction.json")
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var config struct{ Models []string }
-	return config.Models, json.Unmarshal(raw, &config)
-}
-
 func buildPrompt(p preparation, instructions string) (string, error) {
-	text, err := sdk.SerializeConversation(slices.Concat(p.Messages, p.TurnPrefix))
+	messages := sdk.ConvertToLlm(slices.Concat(p.Messages, p.TurnPrefix))
+	raw := make([]json.RawMessage, len(messages))
+	for i, msg := range messages {
+		b, err := json.Marshal(msg)
+		if err != nil {
+			return "", err
+		}
+		raw[i] = b
+	}
+	text, err := sdk.SerializeConversation(raw)
 	if err != nil {
 		return "", err
 	}
@@ -210,45 +215,58 @@ func buildPrompt(p preparation, instructions string) (string, error) {
 		prompt += "<previous-summary>\n" + p.PreviousSummary + "\n</previous-summary>\n\n"
 	}
 	prompt += format
+	if len(p.TurnPrefix) > 0 {
+		prompt += "\nThe last turn is unfinished. Preserve its original request, progress and context needed to continue."
+	}
 	if instructions != "" {
 		prompt += "\n\nAdditional focus: " + instructions
 	}
 	return prompt, nil
 }
 
-func summarise(ctx sdk.Context, name, prompt string) (string, error) {
+// Three bytes per token is a heuristic, not a tokenizer. Providers can still reject a request.
+func fits(prompt string, output, window float64) bool {
+	return window == 0 || float64((len(systemPrompt)+len(prompt)+2)/3)+output <= window
+}
+
+func summarise(ctx sdk.Context, name, prompt string) (string, any, error) {
 	provider, id, ok := strings.Cut(name, "/")
 	if !ok {
-		return "", errors.New("want provider/model")
+		return "", nil, errors.New("want provider/model")
 	}
 	registry := ctx.ModelRegistry()
 	model, err := registry.Find(provider, id)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if model == nil {
-		return "", errors.New("model not found")
+		return "", nil, errors.New("model not found")
+	}
+	if model["api"] == "pi-virtual" {
+		return "", nil, errors.New("virtual models can route outside the list")
 	}
 	window, _ := model["contextWindow"].(float64)
-	output := outputLimit(model)
-	if !fits(prompt, output, window) {
-		return "", errors.New("conversation too large for it")
+	output := 16000.0
+	if limit, _ := model["maxTokens"].(float64); limit > 0 {
+		output = min(output, limit)
 	}
+	if !fits(prompt, output, window) {
+		return "", nil, fmt.Errorf("estimated request exceeds %.0f-token window; configure a larger allowed model or start a new session", window)
+	}
+	stream := registry.StreamSimple(model, map[string]any{
+		"systemPrompt": systemPrompt,
+		"messages":     []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": prompt}}}},
+	}, map[string]any{"maxTokens": output, "cacheRetention": "none"})
+	// Result can block after abort. Never wait for it before honouring Escape.
 	reply := make(chan map[string]any, 1)
-	go func() {
-		// cacheRetention none also tells pig-claude-bridge this is a one-off call.
-		reply <- registry.StreamSimple(model, map[string]any{
-			"systemPrompt": systemPrompt,
-			"messages":     []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": prompt}}}},
-		}, map[string]any{"maxTokens": output, "cacheRetention": "none"}).Result()
-	}()
-	var message map[string]any
+	go func() { reply <- stream.Result() }()
 	select {
 	case <-ctx.Done():
-		return "", ctx.Err()
-	case message = <-reply:
+		return "", nil, ctx.Err()
+	case message := <-reply:
+		text, err := replyText(message)
+		return text, message["usage"], err
 	}
-	return replyText(message)
 }
 
 func replyText(message map[string]any) (string, error) {
@@ -256,31 +274,20 @@ func replyText(message map[string]any) (string, error) {
 		detail, _ := message["errorMessage"].(string)
 		return "", fmt.Errorf("stopped with %q %s", reason, detail)
 	}
-	var text strings.Builder
-	content, _ := message["content"].([]any)
-	for _, block := range content {
-		if b, _ := block.(map[string]any); b["type"] == "text" {
-			s, _ := b["text"].(string)
-			text.WriteString(s)
-		}
-	}
-	if strings.TrimSpace(text.String()) == "" {
+	text, err := sdk.ContentText(message["content"], "")
+	if err != nil || strings.TrimSpace(text) == "" {
 		return "", errors.New("empty summary")
 	}
-	return text.String(), nil
+	return text, nil
 }
 
 func files(p preparation) (read, modified []string) {
-	list := func(raw json.RawMessage) (out []string) {
-		_ = json.Unmarshal(raw, &out)
-		return out
-	}
-	modified = append([]string{}, list(p.FileOps.Written)...)
-	modified = append(modified, list(p.FileOps.Edited)...)
+	modified = append([]string{}, p.FileOps.Written...)
+	modified = append(modified, p.FileOps.Edited...)
 	slices.Sort(modified)
 	modified = slices.Compact(modified)
 	read = []string{}
-	for _, f := range list(p.FileOps.Read) {
+	for _, f := range p.FileOps.Read {
 		if !slices.Contains(modified, f) {
 			read = append(read, f)
 		}

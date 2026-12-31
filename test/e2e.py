@@ -32,7 +32,7 @@ agent = WORK / "agent"; agent.mkdir()
 def provider(*models):
     return {"baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "api": "openai-completions", "apiKey": "fake",
             "models": [{"id": m, "name": m, "contextWindow": w, "maxTokens": 32000, "input": ["text"], "reasoning": False,
-                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}} for m, w in models]}
+                        "cost": {"input": 2, "output": 5, "cacheRead": 0, "cacheWrite": 0}} for m, w in models]}
 (agent / "models.json").write_text(json.dumps({"providers": {
     "pa": provider(("expensive", 1000000), ("haiku", 1000000)), "pb": provider(("other", 1000000), ("luna", 272000))}}))
 (agent / "settings.json").write_text(json.dumps({"enableInstallTelemetry": False, "retry": {"enabled": False},
@@ -70,14 +70,16 @@ class Pig:
     def compact(self):
         sent.clear(); r = self.reply(self.send(type="compact"))
         return r.get("data", {}).get("summary") if r.get("success") else None, [m for m, _ in sent]
+    def stats(self): return self.reply(self.send(type="get_session_stats"))["data"]
     def close(self): self.p.stdin.close(); self.p.wait(15)
 
 fails = 0
 def check(name, ok, detail=""):
     global fails; fails += not ok; print("ok  " if ok else "FAIL", name, "" if ok else detail, flush=True)
 
-p = Pig("pa/expensive"); p.chat(); s, m = p.compact()
-check("own provider first (a)", m == ["haiku"] and s == "summary by haiku", (s, m)); p.close()
+p = Pig("pa/expensive"); p.chat(); before = p.stats(); s, m = p.compact(); after = p.stats()
+check("own provider first (a)", m == ["haiku"] and s == "summary by haiku", (s, m))
+check("summary usage and cost counted once", after["tokens"]["total"] == before["tokens"]["total"] + 105 and abs(after["cost"] - before["cost"] - 0.000225) < 1e-9); p.close()
 p = Pig("pb/other"); p.chat(); s, m = p.compact()
 check("own provider first (b)", m == ["luna"], (s, m)); p.close()
 p = Pig("pa/expensive"); p.chat(); bad.add("haiku"); s, m = p.compact()
@@ -87,7 +89,14 @@ check("both fail: cancelled, session model unused", s is None and "expensive" no
 p = Pig("pa/expensive", config="{oops"); p.chat(); s, m = p.compact()
 check("broken config: cancelled", s is None and m == [], (s, m)); p.close()
 p = Pig("pa/expensive", config=None); p.chat(); s, m = p.compact()
-check("no config: PiG's own", s is not None and set(m) == {"expensive"}, (s, m)); p.close()
+check("missing config: cancelled", s is None and not m and p.notes, (s, m)); p.close()
+p = Pig("pa/expensive", config='{"models":["pa/expensive","pb/luna"]}'); p.chat(); s, m = p.compact()
+check("listed session model is allowed", m == ["expensive"], (s, m)); p.close()
+strict = '{"models":["pa/haiku"],"requireScrub":true}'
+p = Pig("pa/expensive", config=strict); p.chat(); s, m = p.compact()
+check("required scrubber absent: no request", not m and s is None and any("scrub" in n for n in p.notes), (s, m)); p.close()
+p = Pig("pa/expensive", config='{"models":["pb/luna"]}'); p.chat(1_000_000); s, m = p.compact()
+check("no room: actionable error, no request", not m and s is None and any("272000" in n and "larger" in n for n in p.notes), p.notes); p.close()
 p = Pig("pb/other"); p.chat(1_000_000); s, m = p.compact()
 check("too large for luna: not sent there", m == ["haiku"], (s, m)); p.close()
 p = Pig("pa/expensive"); p.chat(); usage["tokens"] = 250000; sent.clear(); p.send(type="prompt", message="third " + "y " * 300)
@@ -97,10 +106,22 @@ p = Pig("pa/expensive"); p.chat(); slow.add("haiku"); sent.clear(); p.send(type=
 p.send(type="abort"); e = p.until(lambda e: e.get("type") == "compaction_end")
 check("abort: stops at once, tries nothing else", e["aborted"] and time.time() - t < 2 and [m for m, _ in sent] == ["haiku"], (e, time.time() - t, [m for m, _ in sent])); p.close()
 
+# A failed post-reply threshold check is repeated before the next prompt on the same leaf.
+p = Pig("pa/expensive"); p.chat(); bad.update(["haiku", "luna"]); usage["tokens"] = 250000
+p.send(type="prompt", message="third " + "y " * 300); p.until(lambda e: e.get("type") == "compaction_end")
+sent.clear(); p.send(type="prompt", message="fourth " + "z " * 300); p.until(lambda e: e.get("type") == "agent_end")
+check("no duplicate attempt before next prompt", sent[0][0] == "expensive", [m for m, _ in sent])
+p.until(lambda e: e.get("type") == "compaction_end")
+check("new reply retries threshold", [m for m, _ in sent][-2:] == ["haiku", "luna"])
+bad.clear(); s, m = p.compact(); check("manual retry still works", m == ["haiku"], (s, m)); p.close()
+
 # Overrides on models that an extension registers, as pig-claude-bridge does.
-ext_file = WORK / "ext-provider.mjs"
-pe = provider(("session", 1000000), ("small", 1000000), ("wide", 1000000))
-ext_file.write_text(f"export default (pi) => pi.registerProvider('pe', {json.dumps(pe)});")
+ext_file = WORK / "fixture"; ext_file.mkdir()
+(ext_file / "go.mod").write_text((ROOT / "extensions/pig-custom-compaction/go.mod").read_text().replace("/extensions/pig-custom-compaction", "/extensions/fixture"))
+(ext_file / "extension.go").write_bytes((ROOT / "test/fixture.go").read_bytes())
+os.environ["TEST_PROVIDER"] = json.dumps(provider(("session", 1000000), ("small", 1000000), ("wide", 1000000)))
+p = Pig("pa/expensive", config='{"models":["router/auto","pb/luna"]}', more=[ext_file]); p.chat(); s, m = p.compact()
+check("reject virtual target before dispatch", m == ["luna"] and any("virtual" in n for n in p.notes), (s, m, p.notes)); p.close()
 settings, models = json.loads((agent / "settings.json").read_text()), json.loads((agent / "models.json").read_text())
 def overrides(model=None, compaction=None):
     (agent / "models.json").write_text(json.dumps({"providers": {**models["providers"], **({"pe": {"modelOverrides": model}} if model else {})}}))
@@ -124,10 +145,17 @@ body = json.loads(sent[-1][1]); limit = body.get("max_completion_tokens", body.g
 check("models.json maxTokens of the summary model", limit == 5000, limit); p.close(); overrides()
 
 if os.environ.get("FENCE"):
-    for name, ext in (("custom", True),):
-        p = Pig("pa/expensive", ext=ext, fence=True); p.ask("hello " + "word " * 100)
-        r = p.reply(p.send(type="bash", command=f"echo {SECRET}")); assert SECRET in json.dumps(r)
-        p.ask("again " + "x " * 300); chat = any(SECRET in raw for _, raw in sent); p.compact()
-        check(f"secret from !cmd hidden: chat", not chat)
-        check(f"secret from !cmd hidden: {name} compaction", sent and not any(SECRET in raw for _, raw in sent)); p.close()
+    p = Pig("pa/expensive", config=strict, fence=True); p.ask("hello " + "word " * 100)
+    # The marker exists only in the shell's output, not in the command itself.
+    marker = "KEEP_THIS_OUTPUT"
+    r = p.reply(p.send(type="bash", command=f"printf '%s%s %s' KEEP_THIS_ OUTPUT {SECRET}"))
+    assert marker in json.dumps(r) and SECRET in json.dumps(r)
+    p.ask("again " + "x " * 300)
+    check("chat keeps shell output but hides secret", any(marker in raw for _, raw in sent) and not any(SECRET in raw for _, raw in sent))
+    s, m = p.compact()
+    check("compaction keeps shell output but hides secret", m == ["haiku"] and marker in sent[0][1] and SECRET not in sent[0][1]); p.close()
+    os.environ["TEST_DUPLICATE"] = "1"
+    p = Pig("pa/expensive", config=strict, more=[ext_file], fence=True); p.chat(); s, m = p.compact()
+    check("two scrub replies: cancelled", not m and s is None, (s, m)); p.close()
+server.shutdown(); server.server_close()
 print("work in", WORK); raise SystemExit(bool(fails))
